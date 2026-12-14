@@ -1,5 +1,12 @@
 # Cambios
 
+## 2026-12-14 · Precio por kilo y retiro en Carrefour
+
+- **Precio por unidad:** cada fila de supermercado muestra el precio por kilo, litro o unidad debajo del precio («$ 4.998 / kg») cuando la tienda lo publica, y la oferta que conviene por unidad cuando las dos son comparables lleva **Más barato por kg** (o por litro, o por unidad). Si la tienda no informa el precio por unidad, no se muestra ni se estima. El dato también acompaña a las ofertas de la pestaña **Promos** y a cada línea de **Tu compra**.
+- **Retiro en Carrefour:** la cotización de Carrefour incluye el retiro sin cargo en el Maxi Tandil. El desglose ofrece **Envío a domicilio** o **Retiro en tienda** con un selector (`aria-pressed`), arranca en la opción más barata del día, muestra el ahorro («Retirás en Carrefour Maxi Tandil · ahorrás $ 3.990,00») y recalcula envío y costo final sin volver a cotizar. En un reparto mixto el retiro aplica solo a la parte de Carrefour y el texto lo aclara; si Carrefour no cotiza retiro para todo el carrito, el desglose queda como antes.
+
+**Verificación:** `tests/compra.spec.cjs` pasa a 360×740 y 1280×800, con fixtures que traen `unit` y `pickup` (precio por unidad visible y marcado del mejor, precio por unidad en promos y en la compra, retiro por defecto cuando es más barato, cambio a envío y vuelta, ahorro visible, reparto sin retiro, sin desborde horizontal). Revisión visual con datos reales a 360 px: cinco unidades de yerba, cotización de Carrefour con retiro gratis a $ 0 frente a $ 3.990 del envío, sin errores de consola.
+
 ## 2026-12-13 · Promos claras y rediseño móvil
 
 La interfaz se rehizo pensando primero en el teléfono (360–430 px) y después en escritorio.

@@ -182,6 +182,9 @@ main { width: 100%; max-width: var(--shell); margin-inline: auto; padding: 1rem 
 .offer[data-store="Monarca"] .offer-store::before { background: var(--monarca); }
 .offer[data-store="Carrefour"] .offer-store::before { background: var(--carrefour); }
 .offer-price { font-size: 1.05rem; font-weight: 750; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.offer-cost { display: grid; justify-items: end; gap: .05rem; min-width: 0; }
+.offer-unit { font-size: .72rem; font-weight: 600; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.unit-tag { font-size: .72rem; font-weight: 750; color: var(--green); }
 .price-old { margin-left: .3rem; color: var(--muted); font-size: .78rem; font-weight: 500; }
 .cheapest {
   display: inline-flex; align-items: center; gap: .3rem; width: fit-content;
@@ -287,6 +290,7 @@ main { width: 100%; max-width: var(--shell); margin-inline: auto; padding: 1rem 
 .deal-name { font-size: .9rem; font-weight: 650; line-height: 1.3; overflow-wrap: anywhere; }
 .deal-price { font-size: .95rem; font-weight: 750; font-variant-numeric: tabular-nums; }
 .deal-price s { font-size: .78rem; font-weight: 500; color: var(--muted); }
+.deal-unit { font-size: .74rem; color: var(--muted); font-variant-numeric: tabular-nums; }
 .deal-link { font-size: .76rem; font-weight: 600; }
 .deal-actions { grid-area: actions; }
 .deal-actions .add, .deal-actions .qty { width: 100%; }
@@ -320,6 +324,7 @@ main { width: 100%; max-width: var(--shell); margin-inline: auto; padding: 1rem 
 .basket-line-head { display: flex; align-items: flex-start; justify-content: space-between; gap: .5rem; }
 .basket-line-head a { font-weight: 650; color: var(--ink); text-decoration: none; overflow-wrap: anywhere; }
 .basket-line-head strong { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.basket-unit { font-size: .74rem; color: var(--muted); font-variant-numeric: tabular-nums; }
 .basket-line-controls { display: flex; align-items: center; gap: .5rem; margin-top: .4rem; }
 .basket-line .chips { margin-top: .35rem; }
 .basket-line-controls .qty-value { flex: none; min-width: 3.5rem; }
@@ -349,6 +354,8 @@ main { width: 100%; max-width: var(--shell); margin-inline: auto; padding: 1rem 
 #quote:disabled { background: #dfe4d4; color: #5d6857; cursor: not-allowed; }
 #quote-status { font-size: .78rem; }
 #quote-status:not(:empty) { margin-top: .1rem; }
+.plan-mode-box { display: grid; gap: .35rem; margin-top: .4rem; }
+.plan-mode-note { font-size: .74rem; color: var(--muted); }
 .plan-options { display: grid; gap: .4rem; margin-top: .4rem; }
 .scenario {
   display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: .25rem .5rem;

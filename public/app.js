@@ -3,6 +3,10 @@
 const stores = ["Monarca", "Carrefour"];
 const money = new Intl.NumberFormat("es-AR", {style: "currency", currency: "ARS"});
 const fmt = (value) => money.format(value / 100);
+// A unit price is a reference, not an amount to pay: whole pesos read shorter.
+const unitMoney = new Intl.NumberFormat("es-AR", {style: "currency", currency: "ARS", maximumFractionDigits: 0});
+const fmtUnit = (value) => unitMoney.format(value / 100);
+const UNIT_MARKS = {kg: ["kg", "por kg"], L: ["L", "por litro"], un: ["un", "por unidad"]};
 const find = (selector) => document.querySelector(selector);
 const results = find("#results");
 const status = find("#status");
@@ -282,6 +286,26 @@ function offerUnitPrice(offer, quantity) {
   return priceFor(offer, qty).total / qty;
 }
 
+// The store publishes the unit price in cents or omits it; nothing is estimated.
+function unitInfo(product) {
+  const unit = product?.unit;
+  const marks = unit && UNIT_MARKS[unit.label];
+  if (!marks || !(unit.price > 0)) return null;
+  return {price: unit.price, label: unit.label,
+    text: fmtUnit(unit.price) + " / " + marks[0], phrase: marks[1]};
+}
+
+// The cheapest offer per kilo, litre or unit only counts when another offer of
+// the same product publishes the same measure and a different price.
+function unitLeader(offers) {
+  const entries = offers.map((offer) => [offer, unitInfo(offer)]).filter(([, info]) => info);
+  return entries.find(([, info]) => {
+    const peers = entries.filter(([, peer]) => peer.label === info.label);
+    return peers.length > 1 && peers.every(([, peer]) => info.price <= peer.price)
+      && peers.some(([, peer]) => info.price < peer.price);
+  })?.[0] || null;
+}
+
 function effectiveText(offer, quantity) {
   const current = priceFor(offer, Math.max(quantity, 1));
   // At one unit a second-unit deal does not discount yet, so look ahead to the
@@ -303,16 +327,21 @@ function effectiveText(offer, quantity) {
   return "";
 }
 
-function renderOffer(offer, quantity, cheapest, units) {
+function renderOffer(offer, quantity, cheapest, units, unitBest) {
   const box = el("div", undefined, "offer");
   box.dataset.store = offer.store;
   const head = el("div", undefined, "offer-head");
   head.append(el("span", offer.store, "offer-store"));
   const unit = units.get(offer);
+  const cost = el("div", undefined, "offer-cost");
   const price = el("strong", fmt(Math.round(unit)), "offer-price");
   if (unit < offer.price - 0.5) price.append(el("s", fmt(offer.price), "price-old"));
-  head.append(price);
+  cost.append(price);
+  const info = unitInfo(offer);
+  if (info) cost.append(el("small", info.text, "offer-unit"));
+  head.append(cost);
   box.append(head);
+  if (info && unitBest === offer) box.append(el("p", "Más barato " + info.phrase, "unit-tag"));
   if (cheapest === offer) {
     const diff = Math.max(...units.values()) - unit;
     if (diff > 0.5) {
@@ -341,7 +370,8 @@ function renderProduct(key, offers) {
   const cheapest = sorted.length > 1
     ? sorted.reduce((best, offer) => (units.get(offer) < units.get(best) ? offer : best))
     : null;
-  for (const offer of sorted) boxes.append(renderOffer(offer, quantity, cheapest, units));
+  const unitBest = unitLeader(sorted);
+  for (const offer of sorted) boxes.append(renderOffer(offer, quantity, cheapest, units, unitBest));
   const controls = el("div", undefined, "qty");
   if (quantity) {
     controls.append(...stepper(key, product.name, quantity, offers));
@@ -441,6 +471,8 @@ function renderBasket() {
       }
       head.append(name, el("strong", fmt(line.total)));
       row.append(head);
+      const info = unitInfo(line.product);
+      if (info) row.append(el("p", info.text, "basket-unit"));
       if (line.promo && typeof line.promo === "object") row.append(chips([line.promo]));
       else if (typeof line.promo === "string" && line.promo) row.append(el("p", line.promo, "muted"));
       const controls = el("div", undefined, "basket-line-controls");
@@ -590,6 +622,8 @@ function renderDeal({store, product}) {
   const price = el("p", undefined, "deal-price");
   price.append(el("strong", fmt(product.price)));
   body.append(price);
+  const info = unitInfo(product);
+  if (info) body.append(el("small", info.text, "deal-unit"));
   const promos = promoList(product.promos);
   if (promos.length) body.append(chips(promos));
   if (typeof product.link === "string" && /^https?:\/\//.test(product.link)) {

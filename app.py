@@ -207,6 +207,32 @@ def barcode(value):
     return value.zfill(14) if re.fullmatch(r"[0-9]{8}|[0-9]{12,14}", value) else ""
 
 
+# A unit price is only trusted while it can describe a package between 10 g and
+# 10 kg (or 10 ml and 10 L). Outside that window the number comes from a
+# misread unit of measure, not from the store, so it is dropped.
+UNIT_PRICE_RATIO = 100
+MONARCA_REFERENCE_UNITS = {"kg": "kg", "lt": "L", "lts": "L", "uds": "un"}
+MONARCA_REFERENCE_UNIT = re.compile(r"^1\s*(kg|lts?|uds)$", re.IGNORECASE)
+
+
+def unit_price(amount, label, price):
+    """Unit price entry, or None when the store published no usable one."""
+    if not label or not amount or not price:
+        return None
+    if not price // UNIT_PRICE_RATIO <= amount <= price * UNIT_PRICE_RATIO:
+        return None
+    return {"price": amount, "label": label}
+
+
+def monarca_unit(product, price):
+    """Price per kg, litre or unit as Monarca publishes it: priceByUnity in
+    pesos against a referenceUnit of "1 kg", "1 lts" or "1 uds"."""
+    match = MONARCA_REFERENCE_UNIT.match(" ".join(str(product.get("referenceUnit") or "").split()))
+    if not match:
+        return None
+    return unit_price(cents(product.get("priceByUnity")), MONARCA_REFERENCE_UNITS[match.group(1).lower()], price)
+
+
 def monarca_products(data, now=None):
     for product in data["products"]["content"]:
         price = cents(product.get("price"))
@@ -215,6 +241,7 @@ def monarca_products(data, now=None):
         promos = [monarca_promo(promo, now) for promo in product.get("promotions") or []]
         yield {
             "store": "Monarca", "id": str(product["id"]), "price": price,
+            "unit": monarca_unit(product, price),
             "ean": barcode(product.get("barcode")),
             "name": " · ".join(dict.fromkeys(part.strip() for part in (
                 product.get("description") or "", product.get("brand") or "",
@@ -224,6 +251,54 @@ def monarca_products(data, now=None):
             "promos": dedupe_promos([entry for entry in promos if entry]),
             "link": "https://web.monarcadigital.com.ar/search?" + urlencode({"q": product.get("barcode") or product["description"]}),
         }
+
+
+CARREFOUR_UNIT_PRICE = re.compile(r"^\(\s*\$\s*([\d.,]+)\s*x\s*(.+?)\s*\)$")
+
+
+def specification_values(product, name):
+    """Values of one catalogue specification, whether the response flattens it
+    at the product root or nests it under properties."""
+    flat = product.get(name)
+    if isinstance(flat, str):
+        return [flat]
+    if isinstance(flat, list):
+        return [str(value) for value in flat if str(value or "").strip()]
+    for prop in product.get("properties") or []:
+        if isinstance(prop, dict) and prop.get("name") == name:
+            return [str(value) for value in prop.get("values") or [] if str(value or "").strip()]
+    return []
+
+
+def carrefour_unit_label(caption):
+    """"1 K." reads as kg and "1 L." or "CENT. CUB.- A 1 L." as L; any other
+    caption ("1 U.", "100 G.") is not a kg/L reference and stays unreadable."""
+    caption = " ".join(str(caption or "").split()).casefold()
+    if re.fullmatch(r"1\s*k(?:g|gr?s?)?\.?", caption):
+        return "kg"
+    if re.fullmatch(r"1\s*l(?:t|ts|itro?s?)?\.?", caption) or caption.endswith("a 1 l."):
+        return "L"
+    return None
+
+
+def carrefour_unit(product, price):
+    """Price per kg or litre of a Carrefour product.
+
+    The catalogue endpoint publishes pricePerUnit and "Gramaje leyenda de
+    conversión" as flattened product lists; the search endpoint leaves
+    pricePerUnit empty and nests both in properties, with the same amount inside
+    "Precio x unidad" ("($7,300.00 x 1 L.)").
+    """
+    caption = next(iter(specification_values(product, "Gramaje leyenda de conversión")), None)
+    amount = next((value for value in map(cents, specification_values(product, "pricePerUnit")) if value is not None), None)
+    for text in specification_values(product, "Precio x unidad"):
+        match = CARREFOUR_UNIT_PRICE.match(text)
+        if match:
+            caption = caption or match.group(2)
+            if amount is None:
+                amount = cents(match.group(1).replace(",", ""))
+            break
+    return unit_price(amount, carrefour_unit_label(caption), price)
 
 
 def carrefour_products(data, seller_id=None):
@@ -305,6 +380,7 @@ def carrefour_products(data, seller_id=None):
                 categories = [categories]
             yield {
                 "store": "Carrefour", "id": str(item["itemId"]), "seller": offer["seller"], "price": price,
+                "unit": carrefour_unit(product, price),
                 "ean": barcode(item.get("ean")), "name": product["productName"],
                 "image": next((image.get("imageUrl") for image in item.get("images") or []), None),
                 "promos": dedupe_promos(promos), "categories": categories,
@@ -317,8 +393,9 @@ def carrefour_percent(regular, price):
 
 
 PROMOTION_PAGE_SIZE = 60
-MONARCA_CATALOG_PAGE_SIZE = 500
-MONARCA_CATALOG_MAX_PAGES = 16
+# hasPromotion=true returns ~700 products and Monarca caps the page at 100.
+MONARCA_PROMOTION_PAGE_SIZE = 100
+MONARCA_PROMOTION_MAX_PAGES = 16
 MONARCA_PAGE_TIMEOUT = 9
 MONARCA_CATALOG_BUDGET = 18
 MONARCA_FETCH_WORKERS = 8
@@ -337,7 +414,7 @@ def fetch_json(url, timeout):
 
 def monarca_catalog_page(page):
     url = "https://api.monarcadigital.com.ar/products/search?" + urlencode({
-        "page": page, "size": MONARCA_CATALOG_PAGE_SIZE, "query": "",
+        "page": page, "size": MONARCA_PROMOTION_PAGE_SIZE, "query": "", "hasPromotion": "true",
     })
     return fetch_json(url, MONARCA_PAGE_TIMEOUT)
 
@@ -345,14 +422,14 @@ def monarca_catalog_page(page):
 def monarca_promotion_entries():
     """Every Monarca product with a direct, second-unit or NxM promo.
 
-    The catalogue is ~7.5k products across 15 pages of 500, and promos are
-    sparse, so all pages are read once (in parallel, within the page timeout)
-    and filtered here instead of paging the raw catalogue to the client.
+    The store answers hasPromotion=true with only the promoted products (a few
+    hundred across pages of 100, the page size it caps), so every page is read
+    in parallel within the page timeout instead of scanning the whole catalogue.
     """
     first = monarca_catalog_page(0).get("products") or {}
     content = list(first.get("content") or [])
     total_pages = int(first.get("totalPages") or 1)
-    pages = list(range(1, min(total_pages, MONARCA_CATALOG_MAX_PAGES)))
+    pages = list(range(1, min(total_pages, MONARCA_PROMOTION_MAX_PAGES)))
     deadline = time.monotonic() + MONARCA_CATALOG_BUDGET
 
     def fetch(page):
@@ -507,19 +584,43 @@ def monarca_search_terms(query):
     return []
 
 
-def delivery_options(logistics):
+PICKUP_CHANNEL = "pickup-in-point"
+
+
+def channel_options(logistics, channel):
+    """Cheapest fee per window of one delivery channel, with its store name.
+
+    The SLA-level price is not the fee: the simulation puts it on each window,
+    so windows are what both channels compare.
+    """
     options = {}
     for sla in logistics.get("slas") or []:
-        if sla.get("deliveryChannel") != "delivery":
+        if sla.get("deliveryChannel") != channel:
             continue
         couriers = tuple(sorted({entry.get("courierId") or "" for entry in sla.get("deliveryIds") or []}))
+        name = None
+        if channel == PICKUP_CHANNEL:
+            name = (sla.get("pickupStoreInfo") or {}).get("friendlyName") or sla.get("name")
         windows = sla.get("availableDeliveryWindows") or ([sla["deliveryWindow"]] if sla.get("deliveryWindow") else [])
         for window in windows:
             price = window.get("price")
             if type(price) is int and price >= 0:
                 key = (sla["id"], couriers, window["startDateUtc"], window["endDateUtc"])
-                options[key] = price + (window.get("tax") or 0)
+                options[key] = (price + (window.get("tax") or 0), name)
     return options
+
+
+def shared_option(window_maps):
+    """Cheapest window every item is offered at the same fee, with its store
+    name. Matching fees on a shared courier/slot describe the same service;
+    different fees have no verified total, so they are dropped."""
+    shared_windows = set.intersection(*(set(options) for options in window_maps))
+    candidates = [
+        (window_maps[0][key][0], key[2], window_maps[0][key][1])
+        for key in shared_windows
+        if all(options[key][0] == window_maps[0][key][0] for options in window_maps)
+    ]
+    return min(candidates, key=lambda entry: (entry[0], entry[1])) if candidates else (None, None, None)
 
 
 def quote_carrefour(items, postal_code):
@@ -539,15 +640,11 @@ def quote_carrefour(items, postal_code):
     )
     if not available:
         return {"available": False}
-    window_maps = [delivery_options(logistics.get(index, {})) for index in range(len(items))]
-    shared_windows = set.intersection(*(set(options) for options in window_maps))
-    # Matching fees on a shared courier/slot describe the same delivery. Different fees have no verified total.
-    windows = [
-        (window_maps[0][key], key[2])
-        for key in shared_windows
-        if all(options[key] == window_maps[0][key] for options in window_maps)
-    ]
-    shipping, starts = min(windows) if windows else (None, None)
+    window_maps = [channel_options(logistics.get(index, {}), "delivery") for index in range(len(items))]
+    shipping, starts, _ = shared_option(window_maps)
+    pickup_price, pickup_starts, pickup_name = shared_option(
+        [channel_options(logistics.get(index, {}), PICKUP_CHANNEL) for index in range(len(items))]
+    )
     lines = []
     for product in products:
         line_total = (product.get("priceDefinition") or {}).get("total")
@@ -558,7 +655,13 @@ def quote_carrefour(items, postal_code):
             "discount": line_total < product["listPrice"] * product["quantity"]
             if type(product.get("listPrice")) is int else bool(product.get("priceTags")),
         })
-    return {"available": True, "shipping": shipping, "starts": starts, "lines": lines}
+    return {
+        "available": True, "shipping": shipping, "starts": starts, "lines": lines,
+        # Pickup is the free alternative to delivery at the Tandil store; null
+        # when no window is common to every item.
+        "pickup": ({"price": pickup_price, "starts": pickup_starts, "name": pickup_name}
+                   if pickup_price is not None else None),
+    }
 
 
 def parse_quote(payload):
