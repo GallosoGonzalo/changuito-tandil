@@ -14,6 +14,10 @@ from zoneinfo import ZoneInfo
 ROOT = Path(__file__).resolve().parent
 STORES = ("Monarca", "Carrefour")
 TANDIL = ZoneInfo("America/Argentina/Buenos_Aires")
+# The in-process lru_cache lives in one Vercel instance, so the CDN gets the
+# same window. Quotes are never cached: they depend on the current checkout.
+SEARCH_CACHE = "public, s-maxage=120"
+PROMOTIONS_CACHE = "public, s-maxage=600, stale-while-revalidate=3600"
 
 
 def cents(value):
@@ -24,8 +28,8 @@ def cents(value):
         return None
 
 
-def active(promo):
-    now = datetime.now(TANDIL)
+def active(promo, now=None):
+    now = now or datetime.now(TANDIL)
     try:
         start, end = (
             datetime.strptime(promo[field], "%d/%m/%Y %H:%M:%S").replace(tzinfo=TANDIL)
@@ -36,21 +40,166 @@ def active(promo):
         return None
 
 
-def monarca_promo(promo):
-    label = promo.get("content") or promo.get("title") or promo.get("description")
-    price = cents(promo.get("totalPrice"))
-    quantity = promo.get("productQuantity")
-    kind = promo.get("type")
-    group = max(1, quantity or 0) if kind == "PERCENTAGE_OFF" else quantity
-    expires = active(promo)
-    # Keep weekday/card-limited campaigns visible in the brochure. The
-    # comparator only applies a promo price when its mechanics are verified.
-    if expires is None or kind not in {"PERCENTAGE_OFF", "PERCENTAGE_N_OFF", "NXM"}:
-        price = None
+# A promo is normalized into one chip: kind tells the mechanism, percent the
+# discount, n/m the NxM rule and short the compact label the UI renders.
+PROMO_KIND_ORDER = {"direct": 0, "second": 1, "nxm": 2, "other": 3}
+# The promotions feed lists second-unit and NxM deals before plain discounts.
+FEED_KIND_ORDER = {"second": 0, "nxm": 1, "direct": 2, "other": 3}
+PROMOTED_KINDS = ("direct", "second", "nxm")
+MONARCA_PRICED_TYPES = {"PERCENTAGE_OFF", "PERCENTAGE_N_OFF", "NXM"}
+
+# Bank, card and wallet benefits (Tarjeta Carrefour, MODO, BSF, banks) are not
+# usable for an online purchase, so they never reach the client.
+BANK_PROMO = re.compile(
+    r"tarjeta|\bbanco\b|bancari[ao]|cr[eé]dito|d[eé]bito|prepaga|billetera|"
+    r"mercado\s*pago|\bmodo\b|cuenta\s*digital|\bbsf\b|\bcabal\b|\bvisa\b|"
+    r"mastercard|naranja|santander|galicia|bbva|\bmacro\b|patagonia|hsbc|"
+    r"credicoop|uala|personal\s*pay",
+    re.IGNORECASE,
+)
+# Catalogue campaigns that name a category instead of this product. Their
+# applicability is unknown, so they are not turned into a chip.
+GENERIC_PROMO = re.compile(
+    r"seleccionad|\bhasta\b|exclusiv|en tu compra|a confirmar|v[aá]lid[oa]", re.IGNORECASE
+)
+SECOND_UNIT = re.compile(r"(?:\b2\s*(?:d[oa]|ª|°)|segunda)\.?\s*unidad\b[^\d]{0,30}(\d{1,3})\s*%", re.IGNORECASE)
+SECOND_PHRASE = re.compile(r"(\d{1,3})\s*%\s*(?:de\s+)?descuento\s+en\s+la\s+segunda\s+unidad", re.IGNORECASE)
+SECOND_PROMO = re.compile(r"\b2\s*(?:d[oa]|ª|°)\.?\s*(?:al\s*)?(\d{1,3})\s*%?", re.IGNORECASE)
+NXM_WORDS = re.compile(r"compra\s+(\d{1,2})\s+productos?[^\d]{0,40}?pagas?\s+(\d{1,2})", re.IGNORECASE)
+NXM_PROMO = re.compile(r"\b(\d{1,2})\s*[x×]\s*(\d{1,2})\b", re.IGNORECASE)
+DIRECT_PROMO = re.compile(r"(\d{1,3})\s*%\s*(?:de\s+)?(?:descuento|dto|off)\b", re.IGNORECASE)
+LIMIT_PROMO = re.compile(r"\bmax(?:imo)?\.?\s*(\d{1,2})\s*(?:unidades|uds|u)\b", re.IGNORECASE)
+
+WEEK_DAY_NAMES = {
+    "lunes": 1, "martes": 2, "miercoles": 3, "jueves": 4, "viernes": 5, "sabado": 6, "domingo": 7,
+    "lun": 1, "mar": 2, "mie": 3, "jue": 4, "vie": 5, "sab": 6, "dom": 7,
+    "monday": 1, "tuesday": 2, "wednesday": 3, "thursday": 4, "friday": 5, "saturday": 6, "sunday": 7,
+    "mon": 1, "tue": 2, "wed": 3, "thu": 4, "fri": 5, "sat": 6, "sun": 7,
+}
+
+
+def promo_limit(label):
+    match = LIMIT_PROMO.search(label or "")
+    if not match:
+        return None
+    limit = int(match.group(1))
+    return limit if limit >= 2 else None
+
+
+def short_label(kind, percent, n, m, label):
+    if kind == "direct" and percent:
+        return f"-{percent}%"
+    if kind == "second" and percent:
+        return f"2da al {percent}%"
+    if kind == "nxm" and n and m:
+        return f"{n}×{m}"
+    compact = " ".join(str(label or "").split())
+    return compact if len(compact) <= 18 else compact[:17].rstrip() + "…"
+
+
+def promo_entry(label, kind, percent=None, n=None, m=None, until=None, estimated=True):
     return {
-        "label": label, "group": group, "price": price, "card": False,
-        "expires": expires, "weekDays": promo.get("weekDays") or [],
+        "label": label, "kind": kind, "percent": percent, "n": n, "m": m,
+        "short": short_label(kind, percent, n, m, label),
+        # expires mirrors until for clients that still read the old key.
+        "until": until, "expires": until, "weekDays": [],
+        "price": None, "group": 1, "limit": promo_limit(label),
+        "estimated": estimated, "card": False,
     }
+
+
+def label_promo(raw, until=None):
+    """Normalize a store label into a promo entry, or None when it is a bank
+    benefit or a campaign that does not prove it applies to this product."""
+    label = " ".join(str(raw or "").split())
+    if not label or BANK_PROMO.search(label):
+        return None
+    second = SECOND_UNIT.search(label) or SECOND_PHRASE.search(label) or SECOND_PROMO.search(label)
+    if second and 0 < int(second.group(1)) <= 100:
+        return promo_entry(label, "second", percent=int(second.group(1)), until=until)
+    nxm = NXM_WORDS.search(label) or NXM_PROMO.search(label)
+    if nxm:
+        n, m = int(nxm.group(1)), int(nxm.group(2))
+        if 2 <= n <= 12 and 1 <= m < n:
+            return promo_entry(label, "nxm", n=n, m=m, until=until)
+    direct = DIRECT_PROMO.search(label)
+    if direct and not GENERIC_PROMO.search(label) and 0 < int(direct.group(1)) <= 100:
+        return promo_entry(label, "direct", percent=int(direct.group(1)), until=until)
+    return None
+
+
+def week_day_numbers(values):
+    """ISO weekday numbers (1=Monday..7=Sunday) of a campaign, or None when it
+    reports restricted days in a format this code cannot read."""
+    if values is None:
+        return set()
+    days, known = set(), True
+    for value in values if isinstance(values, (list, tuple)) else [values]:
+        if type(value) is int and 0 <= value <= 7:
+            days.add(value)
+        elif isinstance(value, str):
+            key = re.sub(r"[^a-z]", "", value.casefold())
+            if key in WEEK_DAY_NAMES:
+                days.add(WEEK_DAY_NAMES[key])
+            elif key.isdigit() and 0 <= int(key) <= 7:
+                days.add(int(key))
+            elif key:
+                known = False
+        else:
+            known = False
+    return days if known else None
+
+
+def week_day_allowed(days, now):
+    if days is None:
+        return False
+    if not days:
+        return True
+    return now.isoweekday() in days or (now.isoweekday() == 7 and 0 in days)
+
+
+def dedupe_promos(promos):
+    """One chip per label, keeping the entry with the best verified price."""
+    best = {}
+    for promo in promos:
+        current = best.get(promo["short"])
+        price = promo.get("price")
+        value = (price is None, price if price is not None else 0)
+        if current is None:
+            best[promo["short"]] = promo
+            continue
+        current_price = current.get("price")
+        if value < (current_price is None, current_price if current_price is not None else 0):
+            best[promo["short"]] = promo
+    return sorted(best.values(), key=lambda promo: (
+        PROMO_KIND_ORDER[promo["kind"]], -(promo["percent"] or 0), promo["short"],
+    ))
+
+
+def monarca_promo(promo, now=None):
+    now = now or datetime.now(TANDIL)
+    raw = promo.get("content") or promo.get("title") or promo.get("description") or ""
+    until = active(promo, now)
+    entry = label_promo(raw, until=until)
+    if entry is None and promo.get("type") == "PXQ" and raw.strip():
+        entry = promo_entry(" ".join(raw.split()), "other", until=until)
+    if entry is None:
+        return None
+    days = week_day_numbers(promo.get("weekDays") or [])
+    entry["weekDays"] = sorted(days) if days is not None else list(promo.get("weekDays") or [])
+    kind = promo.get("type")
+    quantity = promo.get("productQuantity")
+    price = cents(promo.get("totalPrice"))
+    if kind == "PERCENTAGE_OFF":
+        entry["group"] = max(1, quantity or 0)
+    elif kind in {"PERCENTAGE_N_OFF", "NXM"} and quantity:
+        entry["group"] = quantity
+    # The promo price only holds while the campaign is running and on its own
+    # weekdays: applying it on any other day shows a price the store won't honour.
+    if kind in MONARCA_PRICED_TYPES and price is not None and until and week_day_allowed(days, now):
+        entry["price"] = price
+        entry["estimated"] = False
+    return entry
 
 
 def barcode(value):
@@ -58,11 +207,12 @@ def barcode(value):
     return value.zfill(14) if re.fullmatch(r"[0-9]{8}|[0-9]{12,14}", value) else ""
 
 
-def monarca_products(data):
+def monarca_products(data, now=None):
     for product in data["products"]["content"]:
         price = cents(product.get("price"))
         if price is None or price <= 0:
             continue
+        promos = [monarca_promo(promo, now) for promo in product.get("promotions") or []]
         yield {
             "store": "Monarca", "id": str(product["id"]), "price": price,
             "ean": barcode(product.get("barcode")),
@@ -71,7 +221,7 @@ def monarca_products(data):
                 product.get("presentation") or "",
             ) if part.strip())),
             "image": (product.get("featuredImage") or {}).get("path"),
-            "promos": [monarca_promo(promo) for promo in product.get("promotions") or []],
+            "promos": dedupe_promos([entry for entry in promos if entry]),
             "link": "https://web.monarcadigital.com.ar/search?" + urlencode({"q": product.get("barcode") or product["description"]}),
         }
 
@@ -92,15 +242,25 @@ def carrefour_products(data, seller_id=None):
             promos = []
             regular = cents(offer.get("ListPrice"))
             if regular and regular > price:
-                promos.append({"label": f"Rebaja incluida · antes ${regular / 100:,.2f}".translate(str.maketrans(",.", ".,")), "price": None})
+                before = f"{regular / 100:,.2f}".translate(str.maketrans(",.", ".,"))
+                promos.append(promo_entry(
+                    f"Rebaja incluida · antes ${before}", "direct",
+                    percent=carrefour_percent(regular, price),
+                ))
             highlights = offer.get("discountHighlights") or offer.get("DiscountHighLight") or []
             for highlight in highlights:
-                promos.append({"label": highlight.get("name"), "price": None})
+                name = highlight.get("name") if isinstance(highlight, dict) else highlight
+                entry = label_promo(name)
+                if entry:
+                    promos.append(entry)
             teasers = (offer.get("PromotionTeasers") or offer.get("promotionTeasers")
                        or offer.get("teasers") or offer.get("Teasers")
                        or product.get("PromotionTeasers") or product.get("promotionTeasers") or product.get("teasers") or [])
             for teaser in teasers:
                 label = teaser.get("name") or teaser.get("Name") or teaser.get("<Name>k__BackingField")
+                entry = label_promo(label)
+                if entry is None:
+                    continue
                 conditions = (teaser.get("conditions") or teaser.get("Conditions")
                               or teaser.get("<Conditions>k__BackingField") or {})
                 condition_parameters = (conditions.get("parameters") or conditions.get("Parameters")
@@ -113,44 +273,33 @@ def carrefour_products(data, seller_id=None):
                            or teaser.get("<Effects>k__BackingField") or {})
                 discount = (effects.get("parameters") or effects.get("Parameters")
                             or effects.get("<Parameters>k__BackingField") or [])
+
                 def parameter_value(parameter, key):
                     title = key.title()
                     return (parameter.get(key) or parameter.get(title)
                             or parameter.get("<" + title + ">k__BackingField"))
-                bins = {parameter_value(param, "name") for param in condition_parameters}
-                card_discount = [
-                    {"name": parameter_value(param, "name"), "value": parameter_value(param, "value")}
-                    for param in discount
-                ]
-                card = (
-                    label == "Tarjeta Carrefour 15%"
-                    and bins == {"RestrictionsBins"}
-                    and not general_values
-                    and not minimum_quantity
-                    and card_discount == [{"name": "PercentualDiscount", "value": "15"}]
-                )
-                promo = {"label": label, "price": (price * 85 + 50) // 100 if card else None, "group": 1, "card": card}
-                pair = re.match(r"^PROMO-2do al (\d+)%\s+Max (\d+) unidades\b", label or "", re.IGNORECASE)
+
                 params = {parameter_value(param, "name"): parameter_value(param, "value") for param in condition_parameters}
                 effect = next((parameter_value(param, "value") for param in discount
                                if parameter_value(param, "name") == "PercentualDiscount"), None)
-                if pair and minimum_quantity == 2 and set(params) == {"SkuIdsList"}:
-                    percent, limit = map(int, pair.groups())
-                    if (
-                        0 < percent <= 100 and limit >= 2 and not general_values
-                        and str(item["itemId"]) in (params["SkuIdsList"] or "").split(",")
-                        and len(discount) == 1 and cents(effect) == percent * 50
-                    ):
-                        promo.update(group=2, limit=limit, price=(price * (200 - percent) + 50) // 100, estimated=True)
-                promos.append(promo)
+                percent = entry["percent"]
+                # A second-unit teaser that names this SKU and whose total effect
+                # is half the second unit discount (25% off the pair = 2nd at 50%).
+                if (
+                    entry["kind"] == "second" and percent and minimum_quantity == 2
+                    and set(params) == {"SkuIdsList"} and not general_values
+                    and str(item["itemId"]) in (params["SkuIdsList"] or "").split(",")
+                    and len(discount) == 1 and cents(effect) == percent * 50
+                ):
+                    entry.update(group=2, price=(price * (200 - percent) + 50) // 100, estimated=True)
+                promos.append(entry)
             clusters = product.get("productClusters") or {}
             if isinstance(clusters, list):
                 clusters = {str(cluster.get("id")): cluster.get("name") for cluster in clusters if isinstance(cluster, dict)}
-            cluster_promos = [
-                name for name in clusters.values()
-                if isinstance(name, str) and re.search(r"\b(2do|segunda|3x2|4x3|\d+%|ahorro|descuento|promo)", name, re.I)
-            ]
-            promos.extend({"label": name, "price": None, "estimated": True} for name in cluster_promos)
+            for name in clusters.values():
+                entry = label_promo(name)
+                if entry:
+                    promos.append(entry)
             categories = product.get("categories") or []
             if isinstance(categories, str):
                 categories = [categories]
@@ -158,38 +307,147 @@ def carrefour_products(data, seller_id=None):
                 "store": "Carrefour", "id": str(item["itemId"]), "seller": offer["seller"], "price": price,
                 "ean": barcode(item.get("ean")), "name": product["productName"],
                 "image": next((image.get("imageUrl") for image in item.get("images") or []), None),
-                "promos": promos, "categories": categories,
+                "promos": dedupe_promos(promos), "categories": categories,
                 "link": "https://www.carrefour.com.ar/" + product["linkText"] + "/p",
             }
 
 
-PROMOTION_PAGE_SIZE = 100
-CARREFOUR_PROMOTION_PAGE_SIZE = 50
+def carrefour_percent(regular, price):
+    return min(99, max(1, round((regular - price) * 100 / regular)))
 
 
-@lru_cache(maxsize=256)
-def monarca_promotions(page, cache_window):
-    headers = {"User-Agent": "curl/8.5.0", "Accept": "*/*"}
+PROMOTION_PAGE_SIZE = 60
+MONARCA_CATALOG_PAGE_SIZE = 500
+MONARCA_CATALOG_MAX_PAGES = 16
+MONARCA_PAGE_TIMEOUT = 9
+MONARCA_CATALOG_BUDGET = 18
+MONARCA_FETCH_WORKERS = 8
+CARREFOUR_PROMOTION_COUNT = 50
+CARREFOUR_PROMOTION_WORKERS = 6
+# Terms the store indexes for second-unit and NxM campaigns, plus one unfiltered
+# page sorted by discount so plain price cuts show up too.
+CARREFOUR_PROMOTION_QUERIES = ("", "2do al 50", "2do al 70", "2do al 80", "3x2", "4x3", "2x1", "segunda unidad")
+STORE_HEADERS = {"User-Agent": "curl/8.5.0", "Accept": "*/*"}
+
+
+def fetch_json(url, timeout):
+    with urlopen(Request(url, headers=STORE_HEADERS), timeout=timeout) as response:
+        return json.load(response)
+
+
+def monarca_catalog_page(page):
     url = "https://api.monarcadigital.com.ar/products/search?" + urlencode({
-        "page": page, "size": PROMOTION_PAGE_SIZE, "query": "",
+        "page": page, "size": MONARCA_CATALOG_PAGE_SIZE, "query": "",
     })
-    with urlopen(Request(url, headers=headers), timeout=15) as response:
-        data = json.load(response)
-    product_data = data.get("products") or {}
-    categories = {}
-    for raw in product_data.get("content") or []:
+    return fetch_json(url, MONARCA_PAGE_TIMEOUT)
+
+
+def monarca_promotion_entries():
+    """Every Monarca product with a direct, second-unit or NxM promo.
+
+    The catalogue is ~7.5k products across 15 pages of 500, and promos are
+    sparse, so all pages are read once (in parallel, within the page timeout)
+    and filtered here instead of paging the raw catalogue to the client.
+    """
+    first = monarca_catalog_page(0).get("products") or {}
+    content = list(first.get("content") or [])
+    total_pages = int(first.get("totalPages") or 1)
+    pages = list(range(1, min(total_pages, MONARCA_CATALOG_MAX_PAGES)))
+    deadline = time.monotonic() + MONARCA_CATALOG_BUDGET
+
+    def fetch(page):
+        if time.monotonic() > deadline:
+            return []
+        try:
+            return list((monarca_catalog_page(page).get("products") or {}).get("content") or [])
+        except (OSError, ValueError):
+            return []
+
+    if pages:
+        with ThreadPoolExecutor(max_workers=min(MONARCA_FETCH_WORKERS, len(pages))) as pool:
+            for page_content in pool.map(fetch, pages):
+                content.extend(page_content)
+    entries = []
+    for raw in content:
         product = next(monarca_products({"products": {"content": [raw]}}), None)
-        if not product:
+        if not product or not any(promo["kind"] in PROMOTED_KINDS for promo in product["promos"]):
             continue
-        labels = [promo["label"] for promo in product["promos"] if promo.get("label")]
-        if not labels:
-            continue
-        category = raw.get("category") or {}
-        name = category.get("description") or category.get("name") or "Otros"
-        categories.setdefault(name, []).append({**product, "promos": labels})
-    total_pages = int(product_data.get("totalPages") or 1)
-    has_more = page + 1 < total_pages
-    return [{"name": name, "products": items} for name, items in sorted(categories.items())], has_more
+        category = raw.get("category") if isinstance(raw.get("category"), dict) else {}
+        entries.append((category.get("description") or category.get("name") or "Otros", product))
+    return entries
+
+
+def carrefour_promotion_entries():
+    def fetch(query):
+        url = "https://www.carrefour.com.ar/api/io/_v/api/intelligent-search/product_search?" + urlencode({
+            "count": CARREFOUR_PROMOTION_COUNT, "query": query, "sort": "discount:desc",
+        }, quote_via=quote)
+        try:
+            return fetch_json(url, 8)
+        except (OSError, ValueError):
+            return {"products": []}
+
+    with ThreadPoolExecutor(max_workers=min(CARREFOUR_PROMOTION_WORKERS, len(CARREFOUR_PROMOTION_QUERIES))) as pool:
+        results = list(pool.map(fetch, CARREFOUR_PROMOTION_QUERIES))
+    entries, seen = [], set()
+    for data in results:
+        for product in carrefour_products(data, seller_id="1"):
+            if product["id"] in seen:
+                continue
+            if not any(promo["kind"] in PROMOTED_KINDS for promo in product["promos"]):
+                continue
+            seen.add(product["id"])
+            entries.append((_carrefour_category(product), product))
+    return entries
+
+
+def product_deal_key(entry):
+    promos = entry[1]["promos"]
+    kinds = [FEED_KIND_ORDER[promo["kind"]] for promo in promos]
+    percents = [promo["percent"] or 0 for promo in promos]
+    return (min(kinds) if kinds else len(FEED_KIND_ORDER), -max(percents, default=0), entry[1]["name"])
+
+
+def promotion_section(store, page, entries):
+    """One page of the already-filtered feed, biggest deals first."""
+    ordered = sorted(entries, key=product_deal_key)
+    counts = {kind: 0 for kind in PROMO_KIND_ORDER}
+    for _, product in ordered:
+        for kind in {promo["kind"] for promo in product["promos"]}:
+            counts[kind] += 1
+    start = page * PROMOTION_PAGE_SIZE
+    window = ordered[start:start + PROMOTION_PAGE_SIZE]
+    categories = {}
+    for name, product in window:
+        categories.setdefault(name, []).append(product)
+    return {
+        "store": store, "page": page,
+        "hasMore": len(ordered) > start + PROMOTION_PAGE_SIZE,
+        "counts": counts,
+        "categories": [{"name": name, "products": items} for name, items in categories.items()],
+    }
+
+
+@lru_cache(maxsize=8)
+def promotion_entries(store, cache_window):
+    return monarca_promotion_entries() if store == "Monarca" else carrefour_promotion_entries()
+
+
+@lru_cache(maxsize=128)
+def promotion_catalog(cache_window, page=0, store=None):
+    selected = (store,) if store else STORES
+    result = []
+    with ThreadPoolExecutor(max_workers=len(selected)) as pool:
+        tasks = {pool.submit(promotion_section, name, page, promotion_entries(name, cache_window)): name
+                 for name in selected}
+        for task in as_completed(tasks):
+            name = tasks[task]
+            try:
+                result.append(task.result())
+            except (OSError, ValueError, KeyError, TypeError):
+                result.append({"store": name, "page": page, "error": True})
+    return sorted(result, key=lambda item: STORES.index(item["store"]))
+
 
 def _carrefour_category(product):
     paths = product.get("categories") or []
@@ -211,62 +469,6 @@ def _carrefour_category(product):
         if any(term in name for term in terms):
             return category
     return "Otros"
-
-
-@lru_cache(maxsize=256)
-def carrefour_promotions(page, cache_window):
-    # Read one catalog page at a time so the initial request stays small.
-    def fetch_catalog_page(catalog_page):
-        start = catalog_page * CARREFOUR_PROMOTION_PAGE_SIZE
-        headers = {"User-Agent": "curl/8.5.0", "Accept": "*/*"}
-        params = {"O": "OrderByBestDiscountDESC", "_from": start, "_to": start + CARREFOUR_PROMOTION_PAGE_SIZE - 1}
-        url = "https://www.carrefour.com.ar/api/catalog_system/pub/products/search?" + urlencode(params)
-        try:
-            with urlopen(Request(url, headers=headers), timeout=8) as response:
-                return json.load(response)
-        except OSError:
-            fallback = "https://www.carrefour.com.ar/api/catalog_system/pub/products/search?" + urlencode(
-                {"_from": start, "_to": start + CARREFOUR_PROMOTION_PAGE_SIZE - 1}
-            )
-            with urlopen(Request(fallback, headers=headers), timeout=8) as response:
-                return json.load(response)
-
-    catalog_page = fetch_catalog_page(page)
-    categories = {}
-    seen = set()
-    for product in carrefour_products({"products": catalog_page}, seller_id="1"):
-        labels = list(dict.fromkeys(
-            promo.get("label") + (" · condición a confirmar" if promo.get("estimated") else "")
-            for promo in product.get("promos") or [] if promo.get("label")
-        ))
-        if not labels or product["id"] in seen:
-            continue
-        seen.add(product["id"])
-        product["promos"] = labels
-        category = _carrefour_category(product)
-        categories.setdefault(category, []).append(product)
-    has_more = len(catalog_page) == CARREFOUR_PROMOTION_PAGE_SIZE
-    return [{"name": name, "products": items} for name, items in sorted(categories.items())], has_more
-
-@lru_cache(maxsize=512)
-def promotion_catalog(cache_window, page=0, store=None):
-    selected = (store,) if store else STORES
-    jobs = {
-        "Monarca": lambda: monarca_promotions(page, cache_window),
-        "Carrefour": lambda: carrefour_promotions(page, cache_window),
-    }
-    result = []
-    with ThreadPoolExecutor(max_workers=len(selected)) as pool:
-        tasks = {pool.submit(jobs[name]): name for name in selected}
-        for task in as_completed(tasks):
-            name = tasks[task]
-            try:
-                categories, has_more = task.result()
-                result.append({"store": name, "page": page, "categories": categories, "hasMore": has_more})
-            except (OSError, ValueError, KeyError, TypeError):
-                result.append({"store": name, "page": page, "error": True})
-    return sorted(result, key=lambda item: STORES.index(item["store"]))
-
 
 
 @lru_cache(maxsize=128)
@@ -378,18 +580,39 @@ def parse_quote(payload):
 
 
 class Handler(BaseHTTPRequestHandler):
-    def send(self, status, content_type, body):
+    def send(self, status, content_type, body, cache_control=None):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
+        if cache_control:
+            self.send_header("Cache-Control", cache_control)
         self.end_headers()
         self.wfile.write(body)
 
-    def send_json(self, payload, status=200):
-        self.send(status, "application/json; charset=utf-8", json.dumps(payload, ensure_ascii=False).encode())
+    def send_json(self, payload, status=200, cache_control=None):
+        self.send(status, "application/json; charset=utf-8",
+                  json.dumps(payload, ensure_ascii=False).encode(), cache_control)
+
+    def respond(self, action):
+        """Answer with JSON even when an unexpected store payload breaks the parse."""
+        try:
+            action()
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except Exception:
+            try:
+                self.send_json({"error": "Error inesperado en el servidor."}, 500)
+            except OSError:
+                pass
 
     def do_POST(self):
+        self.respond(self.handle_quote)
+
+    def do_GET(self):
+        self.respond(self.handle_get)
+
+    def handle_quote(self):
         if urlsplit(self.path).path != "/api/quote":
             self.send_json({"error": "Ruta desconocida."}, 404)
             return
@@ -406,7 +629,7 @@ class Handler(BaseHTTPRequestHandler):
         except (OSError, ValueError, KeyError, TypeError):
             self.send_json({"error": "Carrefour no pudo cotizar esta compra."}, 502)
 
-    def do_GET(self):
+    def handle_get(self):
         url = urlsplit(self.path)
         assets = {
             "/": ("index.html", "text/html"),
@@ -432,7 +655,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"error": "Página o supermercado inválido."}, 400)
                 return
             catalog = promotion_catalog(int(time.time() // 600), page, store)
-            self.send_json({"stores": catalog})
+            self.send_json({"stores": catalog}, cache_control=PROMOTIONS_CACHE)
             return
         if url.path != "/api/search":
             self.send_json({"error": "Ruta desconocida."}, 404)
@@ -449,7 +672,10 @@ class Handler(BaseHTTPRequestHandler):
                     products.extend(task.result())
                 except (OSError, ValueError, KeyError, TypeError):
                     errors.append(tasks[task])
-        self.send_json({"products": products, "errors": errors}, 502 if len(errors) == len(STORES) else 200)
+        status = 502 if len(errors) == len(STORES) else 200
+        # A partial answer is not cached at the edge so the failed store retries.
+        self.send_json({"products": products, "errors": errors}, status,
+                       cache_control=SEARCH_CACHE if status == 200 and not errors else None)
 
 
 if __name__ == "__main__":

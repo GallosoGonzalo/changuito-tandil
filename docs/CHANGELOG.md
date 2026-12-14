@@ -1,5 +1,19 @@
 # Cambios
 
+## 2026-12-13 · Promos claras y rediseño móvil
+
+La interfaz se rehizo pensando primero en el teléfono (360–430 px) y después en escritorio.
+
+- **Resultados compactos:** foto, nombre y una fila por supermercado con precio, chip corto de la promo y precio efectivo calculado con la misma función que la compra («2 por $… · c/u $…»). La tienda más barata lleva la etiqueta **Más barato** con la diferencia por unidad.
+- **Cantidad en la tarjeta:** cada resultado tiene su − / +; no hace falta ir al changuito para cambiar unidades. El foco de teclado se conserva al sumar o quitar.
+- **Changuito siempre a mano:** en el teléfono se abre como hoja inferior desde la barra «Tu compra · N · $total»; agrupa por supermercado («Qué comprar en Monarca / Carrefour»), muestra el total de cada uno, permite copiar la lista y deja el envío como paso aparte y plegado.
+- **Pestaña Promos:** las ofertas dejan de ser un acordeón escondido. Se listan con filtros por tipo, selector de tienda, esqueleto de carga, **Ver más** y **Agregar** directo al changuito.
+- **Promos sin texto largo:** solo se ve el chip normalizado (`-20%`, `2da al 70%`, `3×2`, `hasta dd/mm`, `lun/mié`); el texto original del catálogo queda dentro del detalle de cada chip. Las promociones de tarjetas y bancos se filtran también del lado del navegador.
+- **Móvil:** sin desborde horizontal de 320 a 430 px, objetivos táctiles de 44 px, buscador de 16 px con `enterkeyhint`, `viewport-fit=cover` y `safe-area-inset` en la barra inferior, `prefers-reduced-motion` respetado y `theme-color` actualizado.
+- **Bugs corregidos:** las promos que llegaban como objetos se mostraban como `[object Object]` y rompían el detalle; los productos de la lista de ofertas no se podían agregar; las imágenes de las ofertas no se veían (quedaban apiladas debajo del ícono y recortadas); el estado de la búsqueda anterior quedaba visible; la cotización llamaba «Compra repartida» a un reparto que era todo de una sola tienda.
+
+**Verificación:** `tests/compra.spec.cjs` pasa a 360×740 y 1280×800 (búsqueda, chips de segunda unidad, precio efectivo, tienda más barata, cantidades, hoja del changuito, cotización, persistencia, filtros y paginación de promos, estado de error y reintento, sin desborde horizontal). Revisión visual con datos reales en el navegador a 320, 360, 430 y 1280 px, sin errores de consola.
+
 ## 2026-11-24 · Tipografía
 
 Los títulos y la marca usan [Bricolage Grotesque](https://github.com/google/fonts/tree/main/ofl/bricolagegrotesque) en lugar de Georgia. «Tandil» conserva el verde claro y deja de ir en cursiva. Los párrafos, formularios y precios usan la tipografía del sistema. La fuente se sirve localmente, sin solicitudes a terceros, con [licencia SIL Open Font License](../public/fonts/OFL-bricolage-grotesque.txt).

@@ -25,15 +25,19 @@ function cartCandidates(date) {
     allocation(item.offers, item.quantity, at).map((line) => ({...line, key})));
   const asStore = (key, item, store) => {
     const product = item.offers.find((offer) => offer.store === store);
-    return product && {key, product, quantity: item.quantity, ...priceFor(product, item.quantity, at)};
+    return product ? {key, product, quantity: item.quantity, ...priceFor(product, item.quantity, at)} : null;
   };
+  // When the cheapest split lands in a single store, name it after that store:
+  // "Compra repartida" would be misleading and duplicates "Todo en ...".
+  const splitStore = split.length && split.every((line) => line.product.store === split[0].product.store)
+    ? split[0].product.store : null;
   const plans = [
-    {name: "Compra repartida", lines: split},
+    {name: splitStore ? "Todo en " + splitStore : "Compra repartida", lines: split},
     ...stores.map((store) => ({
       name: "Todo en " + store,
       lines: entries.map(([key, item]) => asStore(key, item, store)),
     })),
-  ];
+  ].filter(({lines}) => lines.every(Boolean));
   const alternative = entries.flatMap(([key, item]) => stores.map((store) => {
     const line = asStore(key, item, store);
     if (!line || item.offers.length < 2) return null;
@@ -42,7 +46,7 @@ function cartCandidates(date) {
   })).filter(Boolean).sort((a, b) => a.net - b.net);
   const seen = new Set();
   return [...plans, ...alternative].filter(({lines}) => {
-    if (lines.includes(null)) return false;
+    if (!lines.every(Boolean)) return false;
     const key = JSON.stringify(lines.map((line) => [line.product.store, line.product.id, line.quantity]).sort());
     if (seen.has(key)) return false;
     seen.add(key);
@@ -118,6 +122,8 @@ function showPlans(plans, chosen, date, keepFocus = false) {
   if (chosen.deliveryDate) breakdown.append(el("p", "Carrefour cotizado para una franja del " + displayDate(tandilDate.format(new Date(chosen.deliveryDate))) + ".", "muted"));
   section.append(options, breakdown);
   if (keepFocus) options.querySelector('[aria-pressed="true"]').focus({preventScroll: true});
+  // The quote is a secondary step: bring the plans into view inside the sheet.
+  else section.scrollIntoView({block: "nearest"});
 }
 
 quoteButton.addEventListener("click", async () => {

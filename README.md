@@ -12,23 +12,36 @@ Requiere Python 3.10 o superior e internet. Si querés abrirlo desde el celular 
 
 ## Cómo comparar
 
-1. Escribí hasta seis búsquedas separadas por comas o tocá **Yerba**, **Leche** o **Detergente** para hacer una consulta al catálogo. Las sugerencias no son precios de muestra.
-2. Compará los precios de la misma presentación y elegí **Agregar**. **Tu compra**, en la barra superior, muestra la cantidad de unidades y te lleva a la lista. Podés sumar o quitar unidades y copiar la lista por supermercado.
-3. Elegí el día de compra y **Cotizar y comparar**. El subtotal del catálogo no es el importe final: cuando hay cotización se separan el envío estimado y el costo final. Cambiá de alternativa para ver su desglose. Los cupones personales y beneficios bancarios no se incluyen en el cálculo.
+1. Escribí hasta seis búsquedas separadas por comas o tocá un ejemplo (**Yerba**, **Leche**, **Detergente**, **Cerveza**) para consultar el catálogo. Las sugerencias no son precios de muestra.
+2. Cada resultado es una tarjeta compacta con la foto, el nombre y una fila por supermercado con el precio, el chip de la promo y, si hay una promo calculable, el precio efectivo («2 por $… · c/u $…»). La tienda más barata queda marcada con **Más barato** y la diferencia por unidad.
+3. Sumá o quitá unidades con el **− / +** de la tarjeta. **Tu compra** queda en la barra inferior del teléfono (en escritorio, al costado): abrila para ver **Qué comprar en Monarca** y **Qué comprar en Carrefour** con el total de cada súper y el botón para copiar la lista.
+4. El envío es un paso aparte, dentro de **Envío y costo final**. Elegí el día y **Calcular costo con envío**: el subtotal del catálogo no es el importe final. Cambiá de alternativa para ver su desglose. Los cupones personales y beneficios bancarios no se incluyen en el cálculo.
 
-[Vista de escritorio](docs/capturas/escritorio.png) · [Vista móvil](docs/capturas/movil.png) · [Cambios y verificación visual](docs/CHANGELOG.md)
+La pestaña **Promos** lista todas las ofertas de ambas tiendas con filtros por tipo (Todas · 2da unidad · Descuento directo · NxM), selector de supermercado, **Ver más** y un botón **Agregar** en cada oferta.
+
+[Capturas de la versión anterior](docs/capturas/escritorio.png) ([móvil](docs/capturas/movil.png)) · [Cambios y verificación](docs/CHANGELOG.md)
 
 ## Precios, envío y promociones
 
-- Agregá productos al changuito y elegí **Cotizar y comparar**. El código postal inicial es 7000. Carrefour se cotiza por SKU, vendedor y cantidad para ese código postal. La cotización usa el total por producto de la simulación y el precio de una franja de entrega común. Si no hay una franja con precio verificable o falta stock, esa opción queda fuera. Se usa el mínimo de compra publicado de $10.000 para la app Carrefour. Para Monarca se toma el envío bonificado publicado para Tandil.
+- Agregá productos, abrí **Envío y costo final** y tocá **Calcular costo con envío**. El código postal inicial es 7000. Carrefour se cotiza por SKU, vendedor y cantidad para ese código postal. La cotización usa el total por producto de la simulación y el precio de una franja de entrega común. Si no hay una franja con precio verificable o falta stock, esa opción queda fuera. Se usa el mínimo de compra publicado de $10.000 para la app Carrefour. Para Monarca se toma el envío bonificado publicado para Tandil.
 - Monarca calcula descuentos directos, segunda unidad y 3×2 cuando la API informa los datos necesarios. Carrefour muestra los descuentos incluidos por la simulación. Las promos informadas por catálogo se muestran como referencia.
-- La sección **Promos** es independiente de la búsqueda y agrupa las ofertas por tienda y categoría cuando cada catálogo está disponible. Abrí el enlace del producto para confirmar condiciones y vigencia en la tienda.
+- Cada promo de la búsqueda llega normalizada como una etiqueta corta (`-20%`, `2da al 70%`, `3×2`) con su tipo (`direct`, `second`, `nxm`, `other`), el porcentaje y, cuando el catálogo lo confirma, el precio promocional y su vigencia. Las promociones bancarias y de tarjetas (por ejemplo «Tarjeta Carrefour 15%») se excluyen porque la compra es online, y las campañas genéricas («Hasta 35% off en productos seleccionados…») no se muestran porque no prueban que apliquen a ese producto.
+- La sección **Promos** es independiente de la búsqueda: se arma con todo el catálogo de cada tienda, se queda solo con los productos que tienen descuento directo, segunda unidad o NxM, ordena primero las ofertas de segunda unidad y NxM, y se pagina de a 60 productos por tienda. Abrí el enlace del producto para confirmar condiciones y vigencia en la tienda.
+- El precio de catálogo y el de la cotización pueden no coincidir: el catálogo publica el precio de lista y la simulación aplica la promoción vigente al confirmar. Ejemplo verificado con yerba Taragüi de 1 kg (SKU 34979): el catálogo informa $5.700 y la simulación 1 unidad a $5.300 y 2 unidades a $7.950 (2do al 50%). La cotización manda: el subtotal del catálogo, y la estimación de segunda unidad que se calcula con él, son solo una referencia para comparar tiendas.
 - Podés elegir un día futuro para comparar promociones por producto con los precios y el envío cotizados hoy; la cotización no aplica beneficios bancarios. La app compara hasta cuatro repartos, incluyendo todo en un supermercado cuando hay oferta para todos los productos. El resultado es la mejor alternativa de las cotizadas.
 - La lista se guarda en el navegador. Volvé a buscar para actualizar los precios de catálogo y cotizá antes de comprar. Confirmá la disponibilidad, el envío y las promociones en la app de cada supermercado.
 
+## Pruebas del backend
+
+Las pruebas de normalización de promos y de los endpoints usan solo la biblioteca estándar y no necesitan red:
+
+```sh
+python3 -m unittest discover -s tests -p 'test_*.py' -v
+```
+
 ## Prueba de interfaz (opcional)
 
-Con el servidor local iniciado, la [prueba de compra](tests/compra.spec.cjs) recorre búsqueda, cantidades, cotización y persistencia a 360 y 1440 px. Intercepta las respuestas de las tiendas para que el resultado no dependa del precio del día. No hace falta instalar Node ni Playwright para usar la aplicación.
+Con el servidor local iniciado, la [prueba de compra](tests/compra.spec.cjs) recorre búsqueda, promos, cantidades, cotización y persistencia a 360 y 1280 px. Intercepta las respuestas de las tiendas para que el resultado no dependa del precio del día. No hace falta instalar Node ni Playwright para usar la aplicación.
 
 Para probarla en macOS o Linux con Node/npm y Google Chrome ya instalados, ejecutá desde la raíz:
 
@@ -43,4 +56,4 @@ Si usás Chromium de Playwright en lugar de Chrome, ejecutá `"$QA/node_modules/
 
 ## Vercel
 
-Desde la carpeta del proyecto, ejecutá `npx vercel login` y después `npx vercel --prod`. También podés importar un repositorio que contenga estos archivos desde el panel de Vercel. La interfaz se sirve desde `public/` y las tiendas se consultan mediante las funciones `/api/search` y `/api/quote`. No requiere credenciales de los supermercados ni variables de entorno.
+Desde la carpeta del proyecto, ejecutá `npx vercel login` y después `npx vercel --prod`. También podés importar un repositorio que contenga estos archivos desde el panel de Vercel. La interfaz se sirve desde `public/` y las tiendas se consultan mediante las funciones `/api/search`, `/api/promotions` y `/api/quote`. Las respuestas de búsqueda y promociones se cachean en el CDN (2 y 10 minutos), y la cotización nunca se cachea porque depende del checkout del momento. No requiere credenciales de los supermercados ni variables de entorno.
