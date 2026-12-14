@@ -74,12 +74,13 @@ CARD_TEASER = {
 }
 
 
-def carrefour_payload(teasers=None, price=5700, list_price=None, clusters=None):
+def carrefour_payload(teasers=None, price=5700, list_price=None, clusters=None, product_fields=None):
     return {"products": [{
         "productName": "Yerba mate Taragüi con palo origen controlado 1 kg.",
         "linkText": "yerba-mate-taragui-con-palo-origen-controlado-1-kg",
         "categories": ["/Almacen/Yerbas/"],
         "productClusters": clusters or {},
+        **(product_fields or {}),
         "items": [{
             "itemId": "34979", "ean": "7790070505507",
             "images": [{"imageUrl": "https://example.test/34979.jpg"}],
@@ -96,6 +97,77 @@ def carrefour_payload(teasers=None, price=5700, list_price=None, clusters=None):
 
 def product(name, promos, store="Monarca"):
     return {"store": store, "id": name, "name": name, "price": 1000, "promos": promos}
+
+
+def monarca_unit_payload(price=2499.0, **fields):
+    """One Monarca catalogue product with the unit-price fields under test."""
+    payload = monarca_payload([])
+    payload["products"]["content"][0].update({"price": price, **fields})
+    return payload
+
+
+def window(start, end, price=0, tax=0):
+    return {"startDateUtc": start, "endDateUtc": end, "price": price, "lisPrice": price, "tax": tax}
+
+
+def sla(identifier, channel, windows, courier="0057_DOM", friendly_name=None):
+    entry = {
+        "id": identifier, "deliveryChannel": channel, "name": identifier,
+        "deliveryIds": [{"courierId": courier}],
+        "price": 0, "listPrice": 0, "tax": 0,
+        "availableDeliveryWindows": windows,
+    }
+    if channel == "pickup-in-point":
+        entry["pickupStoreInfo"] = {"isPickupStore": True, "friendlyName": friendly_name}
+        entry["pickupPointId"] = "carrefourar0057_0057PR"
+    return entry
+
+
+# Carrefour simulation for SKU 34979 at CP 7000: $3.990 delivery windows and a
+# free pickup point (Drive 0057PR, "Carrefour Maxi Tandil").
+DELIVERY_WINDOWS = [
+    window("2026-12-14T18:00:00+00:00", "2026-12-14T20:30:59+00:00", 399000),
+    window("2026-12-14T14:00:00+00:00", "2026-12-14T18:00:59+00:00", 399000),
+]
+PICKUP_WINDOWS = [
+    window("2026-12-15T10:00:00+00:00", "2026-12-15T14:00:59+00:00"),
+    window("2026-12-14T14:00:00+00:00", "2026-12-14T18:00:59+00:00"),
+]
+
+
+def delivery_sla():
+    return sla("Envío a Domicilio", "delivery", DELIVERY_WINDOWS)
+
+
+def pickup_sla(windows=None, friendly_name="Carrefour Maxi Tandil"):
+    return sla("Drive (0057PR)", "pickup-in-point", PICKUP_WINDOWS if windows is None else windows,
+               courier="0057_DRV", friendly_name=friendly_name)
+
+
+def simulation_payload(slas_per_item, quantity=2, price=5300, list_price=5700):
+    return {
+        "items": [{
+            "id": "34979", "seller": "1", "quantity": quantity, "availability": "available",
+            "priceDefinition": {"total": price * quantity}, "listPrice": list_price, "priceTags": [],
+        } for _ in slas_per_item],
+        "logisticsInfo": [{"itemIndex": index, "slas": slas} for index, slas in enumerate(slas_per_item)],
+    }
+
+
+class FakeResponse:
+    """Stand-in for the store HTTP response so the quote runs without network."""
+
+    def __init__(self, payload):
+        self.payload = payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        return False
+
+    def read(self, *args):
+        return json.dumps(self.payload).encode()
 
 
 class LabelNormalizationTests(unittest.TestCase):
@@ -308,6 +380,142 @@ class CarrefourPromoTests(unittest.TestCase):
         [product] = list(app.carrefour_products(payload, seller_id="1"))
         self.assertEqual(product["seller"], "1")
         self.assertEqual(product["price"], 570000)
+
+
+class UnitPriceTests(unittest.TestCase):
+    """S1: the unit price the store publishes, or null when it is not verifiable.
+
+    Fixtures are the real field shapes: Monarca publishes priceByUnity (pesos)
+    with referenceUnit ("1 kg", "1 lts", "1 uds"); Carrefour flattens
+    pricePerUnit and "Gramaje leyenda de conversión" at the catalogue product
+    root and nests them in properties on the search endpoint, where pricePerUnit
+    is empty and "Precio x unidad" carries "($7,300.00 x 1 L.)".
+    """
+
+    def monarca_unit(self, **fields):
+        [product] = list(app.monarca_products(monarca_unit_payload(**fields)))
+        return product["unit"]
+
+    def carrefour_unit(self, price=2200, **product_fields):
+        payload = carrefour_payload(teasers=[], price=price, product_fields=product_fields)
+        [product] = list(app.carrefour_products(payload))
+        return product["unit"]
+
+    def test_monarca_unit_price_and_label(self):
+        for reference, label in (("1 kg", "kg"), ("1 lts", "L"), ("1 uds", "un")):
+            with self.subTest(reference_unit=reference):
+                self.assertEqual(
+                    self.monarca_unit(priceByUnity=4998.0, referenceUnit=reference),
+                    {"price": 499800, "label": label},
+                )
+
+    def test_monarca_unknown_units_are_null(self):
+        for reference in ("1 mts", "100 ml", "", None):
+            with self.subTest(reference_unit=reference):
+                self.assertIsNone(self.monarca_unit(priceByUnity=4998.0, referenceUnit=reference))
+        self.assertIsNone(self.monarca_unit(referenceUnit="1 kg"))
+
+    def test_monarca_implausible_unit_price_is_null(self):
+        self.assertIsNone(self.monarca_unit(priceByUnity=49980000.0, referenceUnit="1 kg"))
+
+    def test_carrefour_catalogue_unit_price(self):
+        self.assertEqual(
+            self.carrefour_unit(pricePerUnit=["4400.00"], **{"Gramaje leyenda de conversión": ["1 K."]}),
+            {"price": 440000, "label": "kg"},
+        )
+
+    def test_carrefour_search_unit_price(self):
+        properties = [
+            {"name": "Precio x unidad", "values": ["($7,300.00 x 1 L.)"]},
+            {"name": "Gramaje leyenda de conversión", "values": ["1 L."]},
+            {"name": "pricePerUnit", "values": []},
+        ]
+        self.assertEqual(
+            self.carrefour_unit(price=1992.9, properties=properties),
+            {"price": 730000, "label": "L"},
+        )
+
+    def test_carrefour_conversion_caption_is_a_litre(self):
+        self.assertEqual(
+            self.carrefour_unit(pricePerUnit=["7300.00"], **{"Gramaje leyenda de conversión": ["CENT. CUB.- A 1 L."]}),
+            {"price": 730000, "label": "L"},
+        )
+
+    def test_carrefour_unknown_units_are_null(self):
+        for leyenda in (["1 U."], ["100 G."], []):
+            with self.subTest(leyenda=leyenda):
+                self.assertIsNone(
+                    self.carrefour_unit(pricePerUnit=["836.25"], **{"Gramaje leyenda de conversión": leyenda})
+                )
+
+    def test_carrefour_implausible_unit_price_is_null(self):
+        self.assertIsNone(
+            self.carrefour_unit(pricePerUnit=["4400000.00"], **{"Gramaje leyenda de conversión": ["1 K."]})
+        )
+
+
+class PickupQuoteTests(unittest.TestCase):
+    """S2: the free pickup point rides along with the delivery quote."""
+
+    def quote(self, slas_per_item):
+        payload = simulation_payload(slas_per_item)
+        items = [{"id": "34979", "seller": "1", "quantity": 2}] * len(slas_per_item)
+        with mock.patch.object(app, "urlopen", lambda *args, **kwargs: FakeResponse(payload)):
+            return app.quote_carrefour(items, "7000")
+
+    def test_delivery_is_unchanged_and_pickup_is_added(self):
+        quote = self.quote([[delivery_sla(), pickup_sla()]])
+        self.assertTrue(quote["available"])
+        self.assertEqual(quote["shipping"], 399000)
+        self.assertEqual(quote["starts"], "2026-12-14T14:00:00+00:00")
+        self.assertEqual(
+            quote["pickup"],
+            {"price": 0, "starts": "2026-12-14T14:00:00+00:00", "name": "Carrefour Maxi Tandil"},
+        )
+
+    def test_no_pickup_sla_returns_null(self):
+        quote = self.quote([[delivery_sla()]])
+        self.assertEqual(quote["shipping"], 399000)
+        self.assertIsNone(quote["pickup"])
+
+    def test_pickup_must_be_offered_for_every_item(self):
+        other_store = pickup_sla(windows=[window("2026-12-20T13:00:00+00:00", "2026-12-20T18:00:59+00:00")])
+        quote = self.quote([[delivery_sla(), pickup_sla()], [delivery_sla(), other_store]])
+        self.assertIsNone(quote["pickup"])
+        self.assertEqual(quote["shipping"], 399000)
+
+    def test_pickup_keeps_only_windows_shared_by_every_item(self):
+        later = [window("2026-12-16T10:00:00+00:00", "2026-12-16T14:00:59+00:00")]
+        quote = self.quote([[delivery_sla(), pickup_sla()], [pickup_sla(windows=[PICKUP_WINDOWS[0]] + later)]])
+        self.assertEqual(
+            quote["pickup"],
+            {"price": 0, "starts": "2026-12-15T10:00:00+00:00", "name": "Carrefour Maxi Tandil"},
+        )
+
+
+class MonarcaPromotionQueryTests(unittest.TestCase):
+    """S3: the promotions feed asks Monarca for hasPromotion=true pages."""
+
+    def test_pages_are_requested_with_has_promotion(self):
+        urls = []
+
+        def fake_fetch(url, timeout):
+            urls.append(url)
+            return {"products": {"content": monarca_payload([monarca_promo()])["products"]["content"],
+                                 "totalPages": 3}}
+
+        with mock.patch.object(app, "fetch_json", fake_fetch):
+            entries = app.monarca_promotion_entries()
+        self.assertEqual(len(urls), 3)
+        self.assertEqual({url.split("page=")[1].split("&")[0] for url in urls}, {"0", "1", "2"})
+        for url in urls:
+            with self.subTest(url=url):
+                self.assertIn("hasPromotion=true", url)
+                self.assertIn("size=100", url)
+        # The feed keeps its (category, product) shape, one entry per page here.
+        self.assertEqual(len(entries), 3)
+        self.assertEqual(entries[0][0], "ALMACEN")
+        self.assertEqual(entries[0][1]["store"], "Monarca")
 
 
 class PromotionFeedTests(unittest.TestCase):

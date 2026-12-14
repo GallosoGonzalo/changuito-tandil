@@ -59,6 +59,7 @@ async function quotePlan(plan, postalCode, date, quoteCache) {
   const carrefour = lines.filter((line) => line.product.store === "Carrefour");
   let shipping = 0;
   let deliveryDate = null;
+  let pickup = null;
   if (carrefour.length) {
     const items = carrefour.map((line) => ({
       id: line.product.id, seller: line.product.seller ?? "1", quantity: line.quantity,
@@ -77,6 +78,8 @@ async function quotePlan(plan, postalCode, date, quoteCache) {
     if (!quote?.available || quote.shipping === null || quote.lines?.length !== carrefour.length) return null;
     shipping = quote.shipping;
     deliveryDate = quote.starts;
+    // El retiro se cotiza junto al envío; si no hay punto para todo el carrito, es null.
+    pickup = quote.pickup && Number.isInteger(quote.pickup.price) ? quote.pickup : null;
     for (const [index, line] of carrefour.entries()) {
       line.total = quote.lines[index].total;
       line.promo = quote.lines[index].discount ? "Descuento incluido en cotización" : null;
@@ -84,21 +87,61 @@ async function quotePlan(plan, postalCode, date, quoteCache) {
     const subtotal = carrefour.reduce((sum, line) => sum + line.total, 0);
     if (subtotal < 1000000) return null;
   }
-  return {...plan, lines, shipping, deliveryDate, ...summarize(lines, shipping)};
+  // Arranca en la entrega más barata; sin retiro cotizado queda el envío de siempre.
+  const mode = pickup && pickup.price < shipping ? "pickup" : "delivery";
+  const fee = mode === "pickup" ? pickup.price : shipping;
+  const products = lines.reduce((sum, line) => sum + line.total, 0);
+  return {...plan, lines, shipping, deliveryDate, pickup, mode, net: products + fee};
 }
 
-function showPlans(plans, chosen, date, keepFocus = false) {
+// El retiro reemplaza al envío de Carrefour; el resto del reparto no cambia.
+function planFee(plan) {
+  return plan.mode === "pickup" && plan.pickup ? plan.pickup.price : plan.shipping;
+}
+
+function planNet(plan) {
+  return plan.lines.reduce((sum, line) => sum + line.total, 0) + planFee(plan);
+}
+
+function deliveryChoice(plans, chosen, date) {
+  const box = el("div", undefined, "plan-mode-box");
+  const group = el("div", undefined, "switch plan-mode");
+  group.setAttribute("role", "group");
+  group.setAttribute("aria-label", "Forma de entrega");
+  for (const [mode, label] of [["delivery", "Envío a domicilio"], ["pickup", "Retiro en tienda"]]) {
+    const option = button(label, () => {
+      chosen.mode = mode;
+      chosen.net = planNet(chosen);
+      showPlans(plans, chosen, date, "mode");
+    });
+    option.setAttribute("aria-pressed", String(chosen.mode === mode));
+    group.append(option);
+  }
+  box.append(group);
+  const difference = chosen.shipping - chosen.pickup.price;
+  const note = ["Retirás en " + (chosen.pickup.name || "Carrefour")];
+  if (difference > 0) note.push("ahorrás " + fmt(difference));
+  else if (difference < 0) note.push("cuesta " + fmt(-difference) + " más que el envío");
+  box.append(el("p", note.join(" · "), "plan-mode-note"));
+  if (chosen.lines.some((line) => line.product.store !== "Carrefour")) {
+    box.append(el("p", "El retiro es solo para los productos de Carrefour.", "plan-mode-note"));
+  }
+  return box;
+}
+
+function showPlans(plans, chosen, date, focus = null) {
   recommended = chosen;
   renderBasket();
   const section = find("#scenarios");
   section.replaceChildren();
+  const ordered = [...plans].sort((a, b) => a.net - b.net);
   const options = el("div", undefined, "plan-options");
   options.setAttribute("role", "group");
   options.setAttribute("aria-label", "Alternativas cotizadas");
-  for (const plan of plans) {
-    const option = button(undefined, () => showPlans(plans, plan, date, true), "scenario");
+  for (const plan of ordered) {
+    const option = button(undefined, () => showPlans(plans, plan, date, "plan"), "scenario");
     option.append(el("span", plan.name, "scenario-name"), el("strong", fmt(plan.net), "scenario-price"));
-    if (plans.length > 1 && plan.net === plans[0].net) {
+    if (ordered.length > 1 && plan.net === ordered[0].net) {
       option.append(el("span", "Menor costo cotizado", "scenario-note"));
     }
     option.setAttribute("aria-pressed", plan === chosen);
@@ -107,11 +150,12 @@ function showPlans(plans, chosen, date, keepFocus = false) {
   }
   const breakdown = el("div");
   breakdown.id = "plan-breakdown";
+  if (chosen.pickup) breakdown.append(deliveryChoice(plans, chosen, date));
   const totals = el("dl", undefined, "plan-totals");
   for (const [label, value, className] of [
     ["Día comparado", displayDate(date)],
-    ["Productos", fmt(chosen.pay - chosen.shipping)],
-    ["Envío estimado", fmt(chosen.shipping)],
+    ["Productos", fmt(chosen.lines.reduce((sum, line) => sum + line.total, 0))],
+    [chosen.mode === "pickup" && chosen.pickup ? "Retiro en tienda" : "Envío estimado", fmt(planFee(chosen))],
     ["Costo final estimado", fmt(chosen.net), "plan-final"],
   ]) {
     const row = el("div", undefined, className);
@@ -121,8 +165,11 @@ function showPlans(plans, chosen, date, keepFocus = false) {
   breakdown.append(totals);
   if (chosen.deliveryDate) breakdown.append(el("p", "Carrefour cotizado para una franja del " + displayDate(tandilDate.format(new Date(chosen.deliveryDate))) + ".", "muted"));
   section.append(options, breakdown);
-  if (keepFocus) options.querySelector('[aria-pressed="true"]').focus({preventScroll: true});
+  const target = focus === "mode"
+    ? section.querySelector('.plan-mode [aria-pressed="true"]')
+    : focus ? options.querySelector('[aria-pressed="true"]') : null;
   // The quote is a secondary step: bring the plans into view inside the sheet.
+  if (target) target.focus({preventScroll: true});
   else section.scrollIntoView({block: "nearest"});
 }
 
@@ -139,7 +186,7 @@ quoteButton.addEventListener("click", async () => {
   const cache = new Map();
   quoteButton.setAttribute("aria-busy", "true");
   quoteButton.disabled = true;
-  quoteStatus.textContent = "Cotizando la compra a domicilio…";
+  quoteStatus.textContent = "Cotizando envío y retiro…";
   try {
     const quotes = await Promise.all(candidates.map((plan) => quotePlan(plan, postalCode, date, cache)));
     if (revision !== basketRevision) return;
